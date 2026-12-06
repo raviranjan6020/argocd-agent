@@ -16,12 +16,17 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"net/url"
+	"regexp"
 	"testing"
 	"time"
 
 	"github.com/argoproj-labs/argocd-agent/internal/auth"
 	authmock "github.com/argoproj-labs/argocd-agent/internal/auth/mocks"
+	"github.com/argoproj-labs/argocd-agent/internal/auth/mtls"
 	"github.com/argoproj-labs/argocd-agent/internal/auth/userpass"
 	issuermock "github.com/argoproj-labs/argocd-agent/internal/issuer/mocks"
 	"github.com/argoproj-labs/argocd-agent/internal/queue"
@@ -33,6 +38,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 )
 
 func Test_Authenticate(t *testing.T) {
@@ -245,6 +252,20 @@ func Test_Authenticate(t *testing.T) {
 		assert.Equal(t, "refresh", r.RefreshToken)
 	})
 
+	t.Run("mtls session records the method in the token subject", func(t *testing.T) {
+		mtlsSubject := `{"clientID":"agent-a","mode":"managed","method":"mtls"}`
+		iss := issuermock.NewIssuer(t)
+		iss.On("IssueAccessToken", mtlsSubject, mock.Anything).Return("access", nil)
+		iss.On("IssueRefreshToken", mtlsSubject, mock.Anything).Return("refresh", nil)
+		auths, err := NewServer(queues, "argocd", spiffeMethods(t), iss)
+		require.NoError(t, err)
+		_, err = auths.Authenticate(peerWithAgentCert(t, "agent-a"), &authapi.AuthRequest{
+			Method:  auth.MethodMTLS,
+			Mode:    "managed",
+			Version: testVersion,
+		})
+		require.NoError(t, err)
+	})
 }
 
 func Test_RefreshToken(t *testing.T) {
@@ -287,6 +308,38 @@ func Test_RefreshToken(t *testing.T) {
 		require.NotNil(t, nr)
 		assert.Equal(t, "access", nr.AccessToken)
 		assert.Equal(t, "refresh", nr.RefreshToken)
+	})
+
+	t.Run("mtls session is only refreshed on the same agent's connection", func(t *testing.T) {
+		mtlsSubject := `{"clientID":"agent-a","mode":"managed","method":"mtls"}`
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+			ok   bool
+		}{
+			{"same agent", peerWithAgentCert(t, "agent-a"), true},
+			{"another agent", peerWithAgentCert(t, "agent-b"), false},
+			{"no client certificate", context.Background(), false},
+		} {
+			claims := issuermock.NewClaims(t)
+			claims.On("GetSubject").Return(mtlsSubject, nil)
+			claims.On("GetExpirationTime").Return(jwt.NewNumericDate(time.Now().Add(time.Hour)), nil).Maybe()
+			iss := issuermock.NewIssuer(t)
+			iss.On("ValidateRefreshToken", "refresh").Return(claims, nil)
+			if tc.ok {
+				iss.On("IssueAccessToken", mtlsSubject, mock.Anything).Return("access", nil)
+			}
+			auths, err := NewServer(queues, "argocd", spiffeMethods(t), iss)
+			require.NoError(t, err)
+			nr, err := auths.RefreshToken(tc.ctx, &authapi.RefreshTokenRequest{RefreshToken: "refresh"})
+			if tc.ok {
+				require.NoError(t, err, tc.name)
+				assert.Equal(t, "access", nr.AccessToken, tc.name)
+			} else {
+				assert.ErrorIs(t, err, errAuthenticationFailed, tc.name)
+				assert.Nil(t, nr, tc.name)
+			}
+		}
 	})
 
 	t.Run("No refresh token supplied", func(t *testing.T) {
@@ -364,4 +417,25 @@ func Test_RefreshToken(t *testing.T) {
 		require.Nil(t, nr)
 	})
 
+}
+
+// spiffeMethods returns auth methods that take the mTLS agent ID from a SPIFFE
+// URI SAN, which --client-cert-subject-match (CN only) does not support.
+func spiffeMethods(t *testing.T) *auth.Methods {
+	t.Helper()
+	ms := auth.NewMethods()
+	m := mtls.NewMTLSAuthentication(regexp.MustCompile(`^spiffe://example\.org/agent/([a-z0-9-]+)$`), mtls.IdentitySourceURI)
+	require.NoError(t, ms.RegisterMethod(auth.MethodMTLS, m))
+	return ms
+}
+
+// peerWithAgentCert returns a context whose TLS peer presents a verified
+// certificate for the given agent as a SPIFFE URI SAN.
+func peerWithAgentCert(t *testing.T, agent string) context.Context {
+	t.Helper()
+	u, err := url.Parse("spiffe://example.org/agent/" + agent)
+	require.NoError(t, err)
+	cert := &x509.Certificate{URIs: []*url.URL{u}}
+	p := &peer.Peer{AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}}}
+	return peer.NewContext(context.Background(), p)
 }
