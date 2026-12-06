@@ -19,6 +19,9 @@ import "context"
 type AuthSubject struct {
 	ClientID string `json:"clientID"`
 	Mode     string `json:"mode"`
+	// Method is the authentication method the session was issued for. It is
+	// empty for tokens issued before this field existed.
+	Method string `json:"method,omitempty"`
 }
 
 // Credentials is a data type for passing arbitrary credentials to auth methods

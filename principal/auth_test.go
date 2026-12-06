@@ -21,9 +21,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
+	"regexp"
 	"testing"
 
 	"github.com/argoproj-labs/argocd-agent/internal/auth"
+	"github.com/argoproj-labs/argocd-agent/internal/auth/mtls"
 	issuermock "github.com/argoproj-labs/argocd-agent/internal/issuer/mocks"
 	"github.com/argoproj-labs/argocd-agent/internal/queue"
 	"github.com/argoproj-labs/argocd-agent/pkg/types"
@@ -435,6 +439,25 @@ func Test_Server_authenticate(t *testing.T) {
 			expectedError: "invalid authentication data",
 			shouldSucceed: false,
 		},
+		{
+			name:          "mtls session on its own agent's connection",
+			setupServer:   func() *Server { return mtlsSessionServer(t, "agent-a", auth.MethodMTLS) },
+			setupContext:  func() context.Context { return mtlsPeerContext(t, "agent-a") },
+			shouldSucceed: true,
+		},
+		{
+			name:          "mtls session on another agent's connection",
+			setupServer:   func() *Server { return mtlsSessionServer(t, "agent-b", auth.MethodMTLS) },
+			setupContext:  func() context.Context { return mtlsPeerContext(t, "agent-a") },
+			expectedError: "invalid authentication data",
+			shouldSucceed: false,
+		},
+		{
+			name:          "token without method is not bound to the connection",
+			setupServer:   func() *Server { return mtlsSessionServer(t, "agent-b", "") },
+			setupContext:  func() context.Context { return mtlsPeerContext(t, "agent-a") },
+			shouldSucceed: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -743,4 +766,41 @@ func (m *mockServerStream) SendHeader(metadata.MD) error {
 }
 
 func (m *mockServerStream) SetTrailer(metadata.MD) {
+}
+
+// mtlsSessionServer returns a server whose issuer accepts "valid-token" for the
+// given agent and auth method, with mTLS identity taken from a SPIFFE URI SAN.
+// --client-cert-subject-match is off, so only the session binding applies.
+func mtlsSessionServer(t *testing.T, agent, method string) *Server {
+	t.Helper()
+	subjectJSON, err := json.Marshal(auth.AuthSubject{ClientID: agent, Mode: "managed", Method: method})
+	require.NoError(t, err)
+	iss := issuermock.NewIssuer(t)
+	iss.On("ValidateAccessToken", "valid-token").Return(&jwt.MapClaims{"sub": string(subjectJSON)}, nil)
+	ms := auth.NewMethods()
+	m := mtls.NewMTLSAuthentication(regexp.MustCompile(`^spiffe://example\.org/agent/([a-z0-9-]+)$`), mtls.IdentitySourceURI)
+	require.NoError(t, ms.RegisterMethod(auth.MethodMTLS, m))
+	return &Server{
+		issuer:       iss,
+		namespace:    "argocd",
+		queues:       queue.NewSendRecvQueues(),
+		authMethods:  ms,
+		options:      &ServerOptions{requireClientCerts: true},
+		namespaceMap: make(map[string]types.AgentMode),
+	}
+}
+
+// mtlsPeerContext returns an incoming request context with "valid-token" and a
+// TLS peer presenting a verified certificate for the given agent.
+func mtlsPeerContext(t *testing.T, agent string) context.Context {
+	t.Helper()
+	u, err := url.Parse("spiffe://example.org/agent/" + agent)
+	require.NoError(t, err)
+	cert := &x509.Certificate{URIs: []*url.URL{u}}
+	p := &peer.Peer{
+		Addr:     &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4242},
+		AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}},
+	}
+	ctx := peer.NewContext(context.Background(), p)
+	return metadata.NewIncomingContext(ctx, metadata.New(map[string]string{"authorization": "valid-token"}))
 }

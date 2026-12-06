@@ -24,6 +24,7 @@ Mutual TLS (mTLS) authentication uses client certificates to authenticate agents
 3. The principal extracts the agent identity from the certificate using one of:
    - **Subject DN** (default): Extract from Common Name (CN) or other subject fields
    - **URI SANs**: Extract from SPIFFE URIs in Subject Alternative Names
+4. The access and refresh tokens issued for this session are bound to that agent ID. On every request and token refresh, the principal extracts the agent ID from the connection's client certificate with the same rules and rejects the request if it differs from the token's agent ID.
 
 ```mermaid
 sequenceDiagram

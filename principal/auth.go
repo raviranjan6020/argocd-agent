@@ -120,6 +120,11 @@ func (s *Server) authenticate(ctx context.Context) (context.Context, error) {
 		return unauthenticated()
 	}
 
+	if err := auth.VerifySessionPeer(ctx, s.authMethods, &agentInfo); err != nil {
+		logCtx.Errorf("session does not match TLS client identity: %v", err)
+		return unauthenticated()
+	}
+
 	// If we require client certificates, we enforce any potential rules for
 	// the certificate here, instead of at time the connection is made.
 	if s.options.requireClientCerts {

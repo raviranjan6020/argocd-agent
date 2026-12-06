@@ -172,6 +172,10 @@ func (s *Server) Authenticate(ctx context.Context, ar *authapi.AuthRequest) (*au
 	}
 
 	subject := &auth.AuthSubject{ClientID: clientID, Mode: ar.Mode}
+	if ar.Method == auth.MethodMTLS {
+		// Bind the session to the certificate's agent ID, see auth.VerifySessionPeer.
+		subject.Method = auth.MethodMTLS
+	}
 	accessToken, refreshToken, err := s.issueTokens(subject, true)
 	if err != nil {
 		logCtx.WithError(err).Warnf("Unable to generate token")
@@ -226,6 +230,11 @@ func (s *Server) RefreshToken(ctx context.Context, r *authapi.RefreshTokenReques
 	err = json.Unmarshal([]byte(subj), subject)
 	if err != nil {
 		return nil, fmt.Errorf("could not unmarshal subject: %w", err)
+	}
+
+	if err := auth.VerifySessionPeer(ctx, s.authMethods, subject); err != nil {
+		logCtx.WithError(err).WithField("client", subject.ClientID).Warn("Refresh token used on a connection of another agent")
+		return nil, errAuthenticationFailed
 	}
 
 	// We only want to issue a new refresh token when the old one is close to
